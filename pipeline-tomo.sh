@@ -9,6 +9,8 @@ FFMPEG_VERSION="4.4.2"
 FFMPEG_LOAD="ffmpeg/${FFMPEG_VERSION}"
 PYLIBS_VERSION="1.1"
 PYLIBS_LOAD="pylibs/${PYLIBS_VERSION}"
+DENOISET_VERSION="0.1.0"
+DENOISET_LOAD="denoiset/${DENOISET_VERSION}"
 
 # GENERATE
 # select mode/task and define terms
@@ -76,7 +78,7 @@ Optional Arguments:
   [-p|--phase-plate]           input micrograph was taken using a phase plate (so we should calculate the phase)
   [-f|--force]                 reprocess all steps (ignore existing results).
   [-m|--mode [spa|tomo]]       pipeline to use: single particle analysis of tomography
-  [-t|--task sum|align|reconstruct|preview|all] what to process; sum the stack, align the stack; just particle pick; reconstruct tomogram; generate preview of tomogram; or all
+  [-t|--task |reconstruct|denoise|preview|all]  reconstruct tomogram; denoise tomogram; generate preview of tomogram; or all
 
 __EOF__
 }
@@ -175,7 +177,7 @@ if [ -z "$MOVIE_FORMAT" ]; then # doesn't allow for movie_format to be undefined
   usage
   exit 1
 elif ! [[ "$MOVIE_FORMAT" =~ ^\.?(tiff|mrc|eer)$ ]]; then
-  echo "Invalid movie format specified: $MOVIE_FORMAT. Valid options are: tif, .tif, mrc, .mrc, eer, .eer."
+  echo "Invalid movie format specified: $MOVIE_FORMAT. Valid options are: tiff, mrc, eer"
   exit 1
 fi
 
@@ -261,27 +263,85 @@ ensure_all_files() {
   fi
 }
 
-#TO DO: add function to kick things off based on the mode
-#and the task specified by the user, and call the appropriate functions 
-#process each input mdoc file
-#the function will ask if the mode is spa, then call do_spa function 
-#if the mode is tomo, then call do_tomo function 
-#else, print an error message and exit 
-for MDOC in "${MDOCS[@]}"; do
+# execution based on if denoiset needs to run concurrently 
+if [[ "$MODE" == "tomo" && ( "$TASK" == "all" || "$TASK" == "denoise" ) ]]; then
+  # save task
+  local orig_task="$TASK"
+  local denoise_pid=""
+  local reconstructed_count=0
 
-  # strip ./
-  if [[ "$MDOC" = ./* ]]; then MDOC="${MDOC:2}"; fi
-  if [[ "$MODE" == "tomo" ]]; then
+  # must run reconstruction even for just denoise (will skip if tomos are already there)
+  local DENOISE_INPUT_DIR=""
+  local reconstructed_dir_abs
+  local path
+  mkdir -p "$RECONSTRUCTED_DIR"
+  reconstructed_dir_abs=$(cd "$RECONSTRUCTED_DIR" && pwd)
+  for MDOC in "${MDOCS[@]}"; do
+    if [[ "$MDOC" = ./* ]]; then MDOC="${MDOC:2}"; fi
+    >&2 echo "MDOC: ${MDOC}"
+
+    TASK="reconstruct"
+    do_tomo
+    reconstructed_count=$((reconstructed_count + 1))
+
+    if [[ -z "$DENOISE_INPUT_DIR" ]]; then
+      DENOISE_INPUT_DIR=$(mktemp -d "${reconstructed_dir_abs}/denoising-stage.XXXXXX")
+    fi
+
+    if [[ -f "$reconstructed_dir_abs/metrics.csv" ]]; then
+      cp "$reconstructed_dir_abs/metrics.csv" "$DENOISE_INPUT_DIR/.metrics.tmp"
+      mv -f "$DENOISE_INPUT_DIR/.metrics.tmp" "$DENOISE_INPUT_DIR/TiltSeries_Metrics.csv"
+    fi
+
+    for path in "$reconstructed_dir_abs"/*EVN_Vol.mrc "$reconstructed_dir_abs"/*ODD_Vol.mrc "$reconstructed_dir_abs"/*_Vol.mrc; do
+      [[ -f "$path" ]] || continue
+      ln -sfn "$path" "$DENOISE_INPUT_DIR/$(basename "$path")"
+    done
+
+    #run only on first iter
+    if [[ -z "$denoise_pid" && "$reconstructed_count" -ge 3 ]]; then
+      TASK="denoise"
+      do_tomo --live &
+      denoise_pid=$!
+    fi
+  done
+
+  # wait for live denoising to complete then make previews (maybe not necessary)
+  if [[ -n "$denoise_pid" ]]; then
+    wait "$denoise_pid"
+    denoise_pid=""
+  fi
+  #    else
+  #      local denoise_status=$?
+  #      denoise_pid=""
+  #      >&2 echo "Error: live tomogram denoising failed with code $denoise_status"
+  #      exit "$denoise_status"
+  #    fi
+
+  # could check for denoised files to run concurrently
+  # for MDOC in "${MDOCS[@]}"; do
+  #  if [[ "$MDOC" = ./* ]]; then MDOC="${MDOC:2}"; fi
+  #  >&2 echo "MDOC: ${MDOC}"
+  TASK="preview"
+  do_tomo
+  # done
+
+  TASK="$orig_task"
+else
+  for MDOC in "${MDOCS[@]}"; do
+    if [[ "$MDOC" = ./* ]]; then MDOC="${MDOC:2}"; fi
+    if [[ "$MODE" == "tomo" ]]; then
       >&2 echo "MDOC: ${MDOC}"
       do_tomo
-  elif [[ "$MODE" == "spa" ]]; then
+    elif [[ "$MODE" == "spa" ]]; then
       do_spa
-  else
-    echo "Invalid mode specified: $MODE"
-    usage
-    exit 1
-  fi
-done
+    else
+      echo "Invalid mode specified: $MODE"
+      usage
+      exit 1
+    fi
+  done
+fi
 }
 
 
@@ -366,7 +426,7 @@ do_spa()
 do_tomo() {
   if [ ${NO_PREAMBLE} -eq 0  ]; then
     do_prepipeline
-    if [[ "$TASK" == "reconstruct" || "$TASK" == "preview" || "$TASK" == "all" ]]; then
+    if [[ "$TASK" == "reconstruct" || "$TASK" == "preview" || "$TASK" == "denoise" || "$TASK" == "all" ]]; then
       local force=${FORCE}
       if [ ${NO_FORCE_GAINREF} -eq 1 ]; then
         FORCE=0
@@ -376,6 +436,7 @@ do_tomo() {
     fi
   else
     # still need to determine correct gainref
+    # this will skip on repetitions
     local force=${FORCE}
     FORCE=0
     if [[ "$GAINREF_FILE" != "" ]]; then
@@ -387,10 +448,9 @@ do_tomo() {
   echo "tomographic_analysis:"
   local reconstructed_dir="$RECONSTRUCTED_DIR"
   local preview_dir="$PREVIEW_DIR"
-  local expected_tomogram="${reconstructed_dir}/$(basename "${MDOC%.*}")_Vol.mrc"
-
-  if [[ "$TASK" != "reconstruct" && "$TASK" != "preview" && "$TASK" != "all" ]]; then
-    >&2 echo "Error: Invalid task specified: $TASK . Valid options are: reconstruct, preview, all."
+  local expected_tomogram="${reconstructed_dir}/$(basename "${MDOC%.*}")_Vol.mrc"  
+  if [[ "$TASK" != "reconstruct" && "$TASK" != "preview" && "$TASK" != "denoise" && "$TASK" != "all" ]]; then
+    >&2 echo "Error: Invalid task specified: $TASK . Valid options are: reconstruct, denoise, preview, all."
     usage
     exit 1
   fi
@@ -405,6 +465,44 @@ do_tomo() {
     else
       tomo_reconstruction "$MDOC" "$GAINREF_FILE" "$reconstructed_dir" || exit $?
       TOMOGRAM=$(tomogram "$MDOC" "$reconstructed_dir") || exit $?
+    fi
+    local duration=$( awk '{print $2-$1}' <<< "$start $(date +%s.%N)" )
+    echo "    duration: $duration"
+    echo "    executed_at: " $(date --utc +%FT%TZ -d @$start)
+  fi
+
+  if [[ "$TASK" == "denoise" || "$TASK" == "all" ]]; then
+    local denoise_args=()
+    if [[ "${1:-}" == "--live" ]]; then
+      denoise_args+=(--live)
+    fi
+  
+    # check for (EVN/ODD) tomogram pairs 
+    if [[ ! -f "$expected_tomogram" ]]; then
+      >&2 echo "Error: tomogram $expected_tomogram does not exist for denoising."
+      exit 1
+    else
+      TOMOGRAM="$expected_tomogram"
+      local required_pairs=3 # default to 3 pairs for denoising (might need to adjust) how many pairs are needed to start denoising
+      if [[ "${1:-}" == "--live" ]]; then
+        required_pairs=1
+      fi
+      local evn_odd_pairs=0
+      local evn_tomogram
+      for evn_tomogram in "$reconstructed_dir"/*_EVN_Vol.mrc; do
+        if [[ -f "$evn_tomogram" && -f "${evn_tomogram%_EVN_Vol.mrc}_ODD_Vol.mrc" ]]; then
+          ((evn_odd_pairs += 1))
+        fi
+      done
+      if (( evn_odd_pairs < required_pairs )); then
+        >&2 echo "Error: denoising requires at least $required_pairs EVN/ODD tomogram pair(s); found $evn_odd_pairs in $reconstructed_dir."
+        exit 1
+      fi
+      # run denoising
+      echo "  - task: denoise"
+      local start=$(date +%s.%N)
+      tomo_denoise "${denoise_args[@]}" || exit $?
+      echo "    files generated in ${RECONSTRUCTED_DIR}/denoised"
     fi
     local duration=$( awk '{print $2-$1}' <<< "$start $(date +%s.%N)" )
     echo "    duration: $duration"
@@ -427,6 +525,7 @@ do_tomo() {
     echo "    duration: $duration"
     echo "    executed_at: " $(date --utc +%FT%TZ -d @$start)
   fi
+
 }
 
 
@@ -617,6 +716,20 @@ tomo_reconstruction() {
     >&2 echo "Warning: expected output $tomogram_mrc was not created."
     return 1
   fi
+
+  local aretomo_metrics="$outdir/TiltSeries_Metrics.csv"
+  local combined_metrics="$outdir/metrics.csv"
+  if [[ ! -f "$aretomo_metrics" ]]; then
+    >&2 echo "Error: AreTomo3 metrics file $aretomo_metrics was not created."
+    return 1
+  fi
+
+  if [[ -f "$combined_metrics" ]]; then
+    tail -n +2 "$aretomo_metrics" >> "$combined_metrics"
+    rm "$aretomo_metrics"
+  else
+    mv "$aretomo_metrics" "$combined_metrics"
+  fi
 }
 
 # find and return the reconstructed tomogram file
@@ -625,7 +738,7 @@ tomogram() {
   local outdir="${2:-OUTDIR}"
   local filename=$(basename -- "$input")
   local prefix="${filename%.*}" #remove extension
-  local all_mrc=("$outdir"/*.mrc)
+  local all_mrc=("$outdir"/*._Vol.mrc)
   if [[ "$prefix" == "$filename" ]]; then
     prefix="$filename"
   fi
@@ -641,6 +754,41 @@ tomogram() {
     >&2 echo "Error: no tomogram .mrc found in $outdir"
     return 1
   fi
+}
+
+tomo_denoise() {
+  local input="${DENOISE_INPUT_DIR}"
+  local outdir="${RECONSTRUCTED_DIR}/denoised"
+  local metrics="${input}/TiltSeries_Metrics.csv"
+  local live_args=()
+
+  if [[ "${1:-}" == "--live" ]]; then
+    live_args+=(--live)
+  fi
+
+  mkdir -p "$outdir"
+  module load ${DENOISET_LOAD} || exit $?
+  >&2 echo "executing: beginning denoising concurrently with reconstruction"
+
+  # debug
+  >&2 echo "input dir: ${input}"
+  >&2 ls -ld "${input}"
+  >&2 echo "EVN: $(ls "${input}" 2>/dev/null | grep -c 'EVN_Vol.mrc')  ODD: $(ls "${input}" 2>/dev/null | grep -c 'ODD_Vol.mrc')" 
+  #t_interval checks every 5 mins (at default)
+  #t_exit waits  30 min between then exits
+
+  denoise3d \
+    --input "${input}" \
+    --output "${outdir}" \
+    --metrics_file "${metrics}" \
+    --bad_patch_low 0.25 \
+    --bad_patch_all 0.3 \
+    --val_fraction 0.34 \
+    --n_denoise 1 \
+    --min_selected 2 \
+    --t_interval 300 \
+    --t_exit 1800 \
+    "${live_args[@]}"
 }
 
 lowpass_filter() {
@@ -748,6 +896,7 @@ PY
 }
 
 generate_preview() {
+  # change input to denoised directory 
   local input="$1"
   local outdir="${2:-.}" # if no output dir is given, put in current dir
   local lowpass="${3:-40.0}"
